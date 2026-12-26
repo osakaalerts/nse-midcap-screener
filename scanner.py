@@ -90,7 +90,9 @@ def update_open_signals():
 
 
 def scan_for_new_signals():
-    universe = pd.read_csv("universe.csv")
+    universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
+    universe.columns = universe.columns.str.strip().str.lower()
+    print("Loaded columns:", list(universe.columns))
     open_res = supabase.table("signals_log").select("ticker").eq("status", "OPEN").execute()
     open_tickers = {row["ticker"] for row in (open_res.data or [])}
     today_str = str(date.today())
