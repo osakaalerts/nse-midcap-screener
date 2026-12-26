@@ -1,21 +1,21 @@
-﻿"ticker,company_name,sector"
-"FEDERALBNK.NS,Federal Bank Ltd,Financial Services"
-"IDFCFIRSTB.NS,IDFC First Bank Ltd,Financial Services"
-"AUBANK.NS,AU Small Finance Bank,Financial Services"
-"PERSISTENT.NS,Persistent Systems,IT"
-"COFORGE.NS,Coforge Ltd,IT"
-"KPITTECH.NS,KPIT Technologies,IT"
-"MPHASIS.NS,Mphasis Ltd,IT"
-"LTTS.NS,L&T Technology Services,IT"
-"DIXON.NS,Dixon Technologies,Consumer Durables"
-"POLYCAB.NS,Polycab India Ltd,Capital Goods"
-"CUMMINSIND.NS,Cummins India Ltd,Capital Goods"
-"BHARATFORG.NS,Bharat Forge Ltd,Automobile"
-"ASHOKLEY.NS,Ashok Leyland Ltd,Automobile"
-"AUROPHARMA.NS,Aurobindo Pharma,Healthcare"
-"LUPIN.NS,Lupin Ltd,Healthcare"
-"ALKEM.NS,Alkem Laboratories,Healthcare"
-"SUZLON.NS,Suzlon Energy Ltd,Power"
-"TATAPOWER.NS,Tata Power Co Ltd,Power"
-"JSWENERGY.NS,JSW Energy Ltd,Power"
-"PIIND.NS,PI Industries Ltd,Chemicals"
+ticker,company_name,sector
+FEDERALBNK.NS,Federal Bank Ltd,Financial Services
+IDFCFIRSTB.NS,IDFC First Bank Ltd,Financial Services
+AUBANK.NS,AU Small Finance Bank,Financial Services
+PERSISTENT.NS,Persistent Systems,IT
+COFORGE.NS,Coforge Ltd,IT
+KPITTECH.NS,KPIT Technologies,IT
+MPHASIS.NS,Mphasis Ltd,IT
+LTTS.NS,L&T Technology Services,IT
+DIXON.NS,Dixon Technologies,Consumer Durables
+POLYCAB.NS,Polycab India Ltd,Capital Goods
+CUMMINSIND.NS,Cummins India Ltd,Capital Goods
+BHARATFORG.NS,Bharat Forge Ltd,Automobile
+ASHOKLEY.NS,Ashok Leyland Ltd,Automobile
+AUROPHARMA.NS,Aurobindo Pharma,Healthcare
+LUPIN.NS,Lupin Ltd,Healthcare
+ALKEM.NS,Alkem Laboratories,Healthcare
+SUZLON.NS,Suzlon Energy Ltd,Power
+TATAPOWER.NS,Tata Power Co Ltd,Power
+JSWENERGY.NS,JSW Energy Ltd,Power
+PIIND.NS,PI Industries Ltd,Chemicals
