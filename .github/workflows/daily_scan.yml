@@ -1,0 +1,22 @@
+name: Daily NSE Midcap Scanner
+
+on:
+  schedule:
+    # 10:45 AM UTC = 4:15 PM IST (Monday–Friday)
+    - cron: "45 10 * * 1-5"
+  workflow_dispatch: # Lets you click "Run workflow" manually anytime
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run Scanner
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python scanner.py
