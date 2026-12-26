@@ -90,9 +90,33 @@ def update_open_signals():
 
 
 def scan_for_new_signals():
-    universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
-    universe.columns = universe.columns.str.strip().str.lower()
-    print("Loaded columns:", list(universe.columns))
+    # the below 3 lines use the stocks mentioned in the csv file.
+#    universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
+#    universe.columns = universe.columns.str.strip().str.lower()
+#    print("Loaded columns:", list(universe.columns))
+
+    # the below line will pick the latest one from NSE site
+
+    NSE_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv"
+    try:
+        import urllib.request, io
+        req = urllib.request.Request(NSE_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_csv = resp.read().decode("utf-8-sig")
+        universe = pd.read_csv(io.StringIO(raw_csv))
+        universe.columns = universe.columns.str.strip().str.lower()
+        # Convert NSE official columns to our schema
+        universe["ticker"] = universe["symbol"].str.strip() + ".NS"
+        universe["company_name"] = universe["company name"].str.strip()
+        universe["sector"] = universe["industry"].str.strip()
+        print(f"Loaded {len(universe)} live Midcap 150 tickers from NSE.")
+    except Exception as e:
+        print(f"NSE download failed ({e}), falling back to local universe.csv")
+        universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
+        universe.columns = universe.columns.str.strip().str.lower()
+
+    # till this line, it will auto pick from NSE
+    
     open_res = supabase.table("signals_log").select("ticker").eq("status", "OPEN").execute()
     open_tickers = {row["ticker"] for row in (open_res.data or [])}
     today_str = str(date.today())
