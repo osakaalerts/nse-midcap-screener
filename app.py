@@ -9,7 +9,6 @@ st.set_page_config(page_title="NSE Midcap Swing Screener", layout="wide")
 # --- CUSTOM CSS FOR MODERN TRADING TERMINAL LOOK ---
 st.markdown("""
 <style>
-    /* Subtle background and tighter padding */
     .stApp {
         background-color: #F4F6F9;
     }
@@ -34,7 +33,6 @@ st.markdown("""
         box-shadow: 0 6px 14px rgba(15, 23, 42, 0.10);
     }
 
-    /* Header row: Ticker + Strategy Badge */
     .card-header {
         display: flex;
         justify-content: space-between;
@@ -49,7 +47,7 @@ st.markdown("""
         letter-spacing: -0.02em;
     }
     .strategy-badge {
-        font-size: 11px;
+        font-size: 10.5px;
         font-weight: 700;
         padding: 4px 10px;
         border-radius: 999px;
@@ -58,7 +56,6 @@ st.markdown("""
         white-space: nowrap;
     }
 
-    /* Company Name & Sector (same color family as ticker, smaller size) */
     .stock-meta {
         font-size: 12.5px;
         color: #475569;
@@ -68,7 +65,6 @@ st.markdown("""
         text-overflow: ellipsis;
     }
 
-    /* 3-Column Price Grid (Prevents truncation on high-priced stocks like MRF) */
     .price-grid {
         display: grid;
         grid-template-columns: repeat(3, 1fr);
@@ -97,12 +93,10 @@ st.markdown("""
         white-space: nowrap;
     }
 
-    /* Color coding for Entry, Stop-Loss, Target */
-    .entry-label, .entry-value { color: #1E40AF; }   /* Royal Blue */
-    .stop-label, .stop-value   { color: #DC2626; }   /* Crimson Red */
-    .target-label, .target-value { color: #059669; } /* Emerald Green */
+    .entry-label, .entry-value { color: #1E40AF; }
+    .stop-label, .stop-value   { color: #DC2626; }
+    .target-label, .target-value { color: #059669; }
 
-    /* Footer Metadata */
     .card-footer {
         display: flex;
         justify-content: space-between;
@@ -115,13 +109,13 @@ st.markdown("""
 
 # Strategy Color Themes (Top border, badge background, badge text)
 STRATEGY_COLORS = {
-    "EMA Pullback": {"accent": "#4F46E5", "bg": "#EEF2FF", "text": "#3730A3"},  # Indigo
-    "Bullish Flag": {"accent": "#D97706", "bg": "#FEF3C7", "text": "#92400E"},  # Amber
-    "Breakout":     {"accent": "#059669", "bg": "#ECFDF5", "text": "#065F46"},  # Emerald
+    "EMA PullBack 20>50":     {"accent": "#4F46E5", "bg": "#EEF2FF", "text": "#3730A3"},  # Indigo
+    "10 EMA Box":             {"accent": "#0EA5E9", "bg": "#E0F2FE", "text": "#0369A1"},  # Sky Blue
+    "10 EMA Box (Watchlist)": {"accent": "#D97706", "bg": "#FEF3C7", "text": "#92400E"},  # Amber
+    "Breakout":               {"accent": "#059669", "bg": "#ECFDF5", "text": "#065F46"},  # Emerald
 }
 DEFAULT_COLOR = {"accent": "#475569", "bg": "#F1F5F9", "text": "#334155"}
 
-# Read-only connection using Streamlit Secrets
 @st.cache_resource
 def init_supabase():
     return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_ANON_KEY"])
@@ -180,7 +174,7 @@ with tab1:
     else:
         open_df = df[df["status"] == "OPEN"].copy()
         f1, f2, f3 = st.columns([1.2, 1.5, 1])
-        tf_filter = f1.selectbox("Timeframe", ["All", "1-5D", "1-4W"])
+        tf_filter = f1.selectbox("Timeframe", ["All", "1-10D", "1-4W"])
         strat_filter = f2.multiselect("Strategy", sorted(open_df["strategy"].unique().tolist()))
         view_mode = f3.radio("View Mode", ["Card Grid", "Table View"], horizontal=True)
 
@@ -197,7 +191,7 @@ with tab1:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "entry_price": st.column_config.NumberColumn("Entry", format="₹%.2f"),
+                    "entry_price": st.column_config.NumberColumn("Entry / Trigger", format="₹%.2f"),
                     "stop_loss": st.column_config.NumberColumn("Stop-Loss", format="₹%.2f"),
                     "target_price": st.column_config.NumberColumn("Target", format="₹%.2f"),
                 }
@@ -211,6 +205,7 @@ with tab1:
                 company = row.get("company_name") or ""
                 sector = row.get("sector") or ""
                 tf = row.get("timeframe") or ""
+                entry_label = "Trigger" if strat == "10 EMA Box (Watchlist)" else "Entry"
 
                 card_html = f"""
                 <div class="signal-card" style="border-top-color: {theme['accent']};">
@@ -223,7 +218,7 @@ with tab1:
                     </div>
                     <div class="price-grid">
                         <div class="price-box">
-                            <span class="price-label entry-label">Entry</span>
+                            <span class="price-label entry-label">{entry_label}</span>
                             <span class="price-value entry-value">₹{row['entry_price']:,.2f}</span>
                         </div>
                         <div class="price-box">
@@ -266,8 +261,9 @@ with tab2:
             title="Win Rate % by Strategy",
             color="strategy",
             color_discrete_map={
-                "EMA Pullback": "#4F46E5",
-                "Bullish Flag": "#D97706",
+                "EMA PullBack 20>50": "#4F46E5",
+                "10 EMA Box": "#0EA5E9",
+                "10 EMA Box (Watchlist)": "#D97706",
                 "Breakout": "#059669",
             }
         )
