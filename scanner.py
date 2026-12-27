@@ -1,141 +1,299 @@
+import io
 import os
-from datetime import date
-import pandas as pd
+import urllib.request
+from datetime import datetime, timezone
 import numpy as np
+import pandas as pd
 import yfinance as yf
-from supabase import create_client, Client
+from supabase import create_client
 
-# Connect to Supabase using secret environment variables
 SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+SUPABASE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-MAX_HOLD_DAYS = {"1-5D": 5, "1-4W": 20}
+MAX_HOLD_DAYS = {
+    "1-10D": 10,
+    "1-4W": 20,
+}
+
+NSE_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv"
+
+
+def load_universe() -> pd.DataFrame:
+    try:
+        req = urllib.request.Request(NSE_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_csv = resp.read().decode("utf-8-sig")
+        df = pd.read_csv(io.StringIO(raw_csv))
+        df.columns = df.columns.str.strip().str.lower()
+        df["ticker"] = df["symbol"].str.strip() + ".NS"
+        df["company_name"] = df["company name"].str.strip()
+        df["sector"] = df["industry"].str.strip()
+        print(f"Loaded {len(df)} live Midcap 150 tickers from NSE.")
+        return df[["ticker", "company_name", "sector"]]
+    except Exception as e:
+        print(f"NSE download failed ({e}), falling back to local universe.csv")
+        df = pd.read_csv("universe.csv", encoding="utf-8-sig")
+        df.columns = df.columns.str.strip().str.lower()
+        return df
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    close = df["Close"].squeeze()
-    high = df["High"].squeeze()
-    low = df["Low"].squeeze()
-    vol = df["Volume"].squeeze()
+    close, high, low, vol = df["Close"], df["High"], df["Low"], df["Volume"]
 
+    df["EMA10"] = close.ewm(span=10, adjust=False).mean()
     df["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    df["EMA21"] = close.ewm(span=21, adjust=False).mean()
     df["EMA50"] = close.ewm(span=50, adjust=False).mean()
-    df["VOL_AVG20"] = vol.rolling(20).mean()
 
-    # RSI (14)
+    df["VOL_AVG20"] = vol.rolling(20).mean()
+    df["VOL_AVG50"] = vol.rolling(50).mean()
+
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, np.nan)
     df["RSI14"] = 100 - (100 / (1 + rs))
 
-    # ATR (14) for safer midcap stop-losses
     tr = pd.concat([
         high - low,
         (high - close.shift()).abs(),
         (low - close.shift()).abs()
     ], axis=1).max(axis=1)
     df["ATR14"] = tr.rolling(14).mean()
-    return df
+
+    return df.dropna()
+
+
+def check_10_ema_box_breakout(df: pd.DataFrame):
+    """
+    Stage 2: '10 EMA Box' (Confirmed Breakout)
+    1. Uptrend first: on box start day, EMA10 > EMA21 > EMA50, and close before box >= 10% above 30-session low close.
+    2. Box: 4 to 15 consecutive sessions where every close >= that day's EMA10 (longest run counts).
+    3. Tight: (box_high - box_low) / box_low <= 0.10 (10%).
+    4. Breakout close: daily close above box_high within the last 3 sessions,
+       with every close since still above box_high and EMA10.
+    Returns (box_low, box_high, vol_ratio, box_len) if valid breakout, else None.
+    """
+    n = len(df)
+    if n < 60:
+        return None
+
+    for bo_offset in (0, 1, 2):
+        bo_idx = n - 1 - bo_offset
+
+        after_bo = df.iloc[bo_idx:]
+        if not (after_bo["Close"] >= after_bo["EMA10"]).all():
+            continue
+
+        bo_close = float(df["Close"].iloc[bo_idx])
+
+        for box_len in range(15, 3, -1):
+            box_end = bo_idx - 1
+            box_start = box_end - box_len + 1
+            if box_start < 31:
+                continue
+
+            box = df.iloc[box_start:box_end + 1]
+
+            if not (box["Close"] >= box["EMA10"]).all():
+                continue
+
+            first = df.iloc[box_start]
+            if not (float(first["EMA10"]) > float(first["EMA21"]) > float(first["EMA50"])):
+                continue
+
+            pre_box_close = float(df["Close"].iloc[box_start - 1])
+            low_30 = float(df["Close"].iloc[box_start - 31:box_start - 1].min())
+            if low_30 <= 0 or (pre_box_close / low_30) < 1.10:
+                continue
+
+            box_high = float(box["High"].max())
+            box_low = float(box["Low"].min())
+            if box_low <= 0 or ((box_high - box_low) / box_low) > 0.10:
+                continue
+
+            if bo_close <= box_high:
+                continue
+            if not (after_bo["Close"] > box_high).all():
+                continue
+
+            vol_avg50 = float(df["VOL_AVG50"].iloc[bo_idx])
+            vol_ratio = (float(df["Volume"].iloc[bo_idx]) / vol_avg50) if vol_avg50 > 0 else 0.0
+            return round(box_low, 2), round(box_high, 2), round(vol_ratio, 2), box_len
+
+    return None
+
+
+def check_10_ema_box_watchlist(df: pd.DataFrame):
+    """
+    Stage 1: '10 EMA Box (Watchlist)' (In a box, not broken out yet)
+    Checks if the stock is currently ending inside a valid 4 to 15 session tight box
+    above the 10 EMA, with the exact same uptrend stack and <=10% depth rules.
+    Returns (box_low, box_high, box_len) if valid watchlist box, else None.
+    """
+    n = len(df)
+    if n < 60:
+        return None
+
+    box_end = n - 1
+    for box_len in range(15, 3, -1):
+        box_start = box_end - box_len + 1
+        if box_start < 31:
+            continue
+
+        box = df.iloc[box_start:box_end + 1]
+
+        # Every close inside the box (including today) >= that day's 10 EMA
+        if not (box["Close"] >= box["EMA10"]).all():
+            continue
+
+        # Rule 1: Uptrend stack on first day of the box
+        first = df.iloc[box_start]
+        if not (float(first["EMA10"]) > float(first["EMA21"]) > float(first["EMA50"])):
+            continue
+
+        # Close before box >= 10% above lowest close of prior 30 sessions
+        pre_box_close = float(df["Close"].iloc[box_start - 1])
+        low_30 = float(df["Close"].iloc[box_start - 31:box_start - 1].min())
+        if low_30 <= 0 or (pre_box_close / low_30) < 1.10:
+            continue
+
+        # Rule 3: Box tightness <= 10%
+        box_high = float(box["High"].max())
+        box_low = float(box["Low"].min())
+        if box_low <= 0 or ((box_high - box_low) / box_low) > 0.10:
+            continue
+
+        # Today must still be inside the box (hasn't closed above prior box high)
+        prior_box_high = float(df["High"].iloc[box_start:box_end].max())
+        today_close = float(df["Close"].iloc[box_end])
+        if today_close > prior_box_high:
+            continue
+
+        return round(box_low, 2), round(box_high, 2), box_len
+
+    return None
 
 
 def update_open_signals():
+    print("Updating open signals...")
     res = supabase.table("signals_log").select("*").eq("status", "OPEN").execute()
-    open_calls = res.data or []
-    today_str = str(date.today())
+    open_rows = res.data or []
+    if not open_rows:
+        print("No open signals to update.")
+        return
 
-    for call in open_calls:
-        ticker = call["ticker"]
+    for row in open_rows:
+        ticker = row["ticker"]
+        strat = row.get("strategy", "")
+        sig_date = pd.to_datetime(row["signal_date"])
         try:
-            hist = yf.download(ticker, period="10d", interval="1d", progress=False)
-            if hist.empty:
+            df = yf.download(ticker, period="3mo", interval="1d", progress=False)
+            if df.empty or len(df) < 15:
                 continue
-            latest = hist.iloc[-1]
-            hi = float(latest["High"].iloc[0] if isinstance(latest["High"], pd.Series) else latest["High"])
-            lo = float(latest["Low"].iloc[0] if isinstance(latest["Low"], pd.Series) else latest["Low"])
-            cl = float(latest["Close"].iloc[0] if isinstance(latest["Close"], pd.Series) else latest["Close"])
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
 
-            entry = float(call["entry_price"])
-            sl = float(call["stop_loss"])
-            tgt = float(call["target_price"])
-            days_held = int(call.get("days_held", 0)) + 1
-            max_days = MAX_HOLD_DAYS.get(call["timeframe"], 20)
+            df["EMA10"] = df["Close"].ewm(span=10, adjust=False).mean()
+            after = df[df.index > sig_date]
+            if after.empty:
+                continue
 
-            status = "OPEN"
+            latest_bar = after.iloc[-1]
+            latest_close = float(latest_bar["Close"])
+            latest_ema10 = float(latest_bar["EMA10"])
+            latest_hi = float(after["High"].max())
+            latest_lo = float(after["Low"].min())
+            days_held = len(after)
+            max_days = MAX_HOLD_DAYS.get(row["timeframe"], 20)
+
+            entry = float(row["entry_price"])
+            sl = float(row["stop_loss"])
+            target = float(row["target_price"])
+
+            new_status = "OPEN"
             exit_price = None
             exit_date = None
-            return_pct = None
 
-            if lo <= sl:
-                status, exit_price, exit_date = "STOP_HIT", sl, today_str
-            elif hi >= tgt:
-                status, exit_price, exit_date = "TARGET_HIT", tgt, today_str
-            elif days_held >= max_days:
-                status, exit_price, exit_date = "TIME_EXIT", round(cl, 2), today_str
+            if strat == "10 EMA Box":
+                if latest_lo <= sl:
+                    new_status = "STOP_HIT"
+                    exit_price = sl
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                elif latest_close < latest_ema10:
+                    new_status = "STOP_HIT"
+                    exit_price = round(latest_close, 2)
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                elif days_held >= max_days:
+                    new_status = "TIME_EXIT"
+                    exit_price = round(latest_close, 2)
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+            elif strat == "10 EMA Box (Watchlist)":
+                # Watchlist box breaks down if it closes under 10 EMA, or expires after 15 days
+                if latest_close < latest_ema10 or latest_lo <= sl:
+                    new_status = "STOP_HIT"
+                    exit_price = round(latest_close, 2)
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                elif days_held >= 15:
+                    new_status = "TIME_EXIT"
+                    exit_price = round(latest_close, 2)
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+            else:
+                if latest_lo <= sl:
+                    new_status = "STOP_HIT"
+                    exit_price = sl
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                elif latest_hi >= target:
+                    new_status = "TARGET_HIT"
+                    exit_price = target
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                elif days_held >= max_days:
+                    new_status = "TIME_EXIT"
+                    exit_price = round(latest_close, 2)
+                    exit_date = after.index[-1].strftime("%Y-%m-%d")
 
-            if status != "OPEN":
-                return_pct = round(((exit_price - entry) / entry) * 100, 2)
+            update_payload = {"days_held": days_held}
+            if new_status != "OPEN":
+                ret_pct = round(((exit_price - entry) / entry) * 100, 2)
+                update_payload.update({
+                    "status": new_status,
+                    "exit_price": exit_price,
+                    "exit_date": exit_date,
+                    "return_pct": ret_pct,
+                })
+                print(f"Closed {ticker} ({strat}): {new_status} ({ret_pct:+.2f}%)")
 
-            supabase.table("signals_log").update({
-                "status": status,
-                "exit_date": exit_date,
-                "exit_price": exit_price,
-                "return_pct": return_pct,
-                "days_held": days_held,
-            }).eq("id", call["id"]).execute()
+            supabase.table("signals_log").update(update_payload).eq("id", row["id"]).execute()
         except Exception as e:
             print(f"Error updating {ticker}: {e}")
 
 
 def scan_for_new_signals():
-    # the below 3 lines use the stocks mentioned in the csv file.
-#    universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
-#    universe.columns = universe.columns.str.strip().str.lower()
-#    print("Loaded columns:", list(universe.columns))
+    print("Scanning Nifty Midcap 150 universe...")
+    universe = load_universe()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # the below line will pick the latest one from NSE site
-
-    NSE_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv"
-    try:
-        import urllib.request, io
-        req = urllib.request.Request(NSE_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw_csv = resp.read().decode("utf-8-sig")
-        universe = pd.read_csv(io.StringIO(raw_csv))
-        universe.columns = universe.columns.str.strip().str.lower()
-        # Convert NSE official columns to our schema
-        universe["ticker"] = universe["symbol"].str.strip() + ".NS"
-        universe["company_name"] = universe["company name"].str.strip()
-        universe["sector"] = universe["industry"].str.strip()
-        print(f"Loaded {len(universe)} live Midcap 150 tickers from NSE.")
-    except Exception as e:
-        print(f"NSE download failed ({e}), falling back to local universe.csv")
-        universe = pd.read_csv("universe.csv", encoding="utf-8-sig")
-        universe.columns = universe.columns.str.strip().str.lower()
-
-    # till this line, it will auto pick from NSE
-    
-    open_res = supabase.table("signals_log").select("ticker").eq("status", "OPEN").execute()
-    open_tickers = {row["ticker"] for row in (open_res.data or [])}
-    today_str = str(date.today())
+    existing = supabase.table("signals_log").select("ticker,strategy").eq("status", "OPEN").execute()
+    open_pairs = {(r["ticker"], r["strategy"]) for r in (existing.data or [])}
 
     for _, row in universe.iterrows():
-        ticker = row["ticker"]
-        if ticker in open_tickers:
-            continue
+        ticker = str(row["ticker"]).strip()
+        company = str(row.get("company_name", "")).strip()
+        sector = str(row.get("sector", "")).strip()
 
         try:
-            df = yf.download(ticker, period="6mo", interval="1d", progress=False)
-            if df.empty or len(df) < 60:
+            df = yf.download(ticker, period="1y", interval="1d", progress=False)
+            if df.empty or len(df) < 80:
                 continue
-
-            # Flatten multi-index columns if returned by yfinance
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
 
-            df = compute_indicators(df).dropna()
+            df = compute_indicators(df)
+            if len(df) < 60:
+                continue
+
             curr, prev = df.iloc[-1], df.iloc[-2]
             close = float(curr["Close"])
             open_p = float(curr["Open"])
@@ -143,61 +301,71 @@ def scan_for_new_signals():
             vol = float(curr["Volume"])
             ema20, ema50 = float(curr["EMA20"]), float(curr["EMA50"])
             prev_ema20, prev_ema50 = float(prev["EMA20"]), float(prev["EMA50"])
-            vol_avg = float(curr["VOL_AVG20"])
+            vol_avg20 = float(curr["VOL_AVG20"])
             rsi = float(curr["RSI14"])
             atr = float(curr["ATR14"])
 
-            strategy = None
-            timeframe = "1-4W"
+            signals_to_insert = []
 
-            # 1. EMA Pullback (Highest probability)
+            # Strategy 1: EMA PullBack 20>50 (1-10D)
             if (close > ema20 > ema50 and ema20 > prev_ema20 and ema50 > prev_ema50
-                    and low <= ema20 * 1.015 and close > open_p and rsi > 50):
-                strategy = "EMA Pullback"
-                timeframe = "1-5D"
+                    and low <= ema20 * 1.015 and close > open_p and rsi > 50 and atr > 0):
+                sl = round(close - 1.5 * atr, 2)
+                target = round(close + 2.0 * (close - sl), 2)
+                signals_to_insert.append(("EMA PullBack 20>50", "1-10D", close, sl, target, 2.0))
 
-            # 2. Bullish Flag (Strong recent move + tight 5-day consolidation breakout)
-            elif (df["Close"].iloc[-6] / df["Close"].iloc[-16] > 1.08
-                    and close > float(df["High"].iloc[-6:-1].max())
-                    and vol > vol_avg * 1.3):
-                strategy = "Bullish Flag"
-                timeframe = "1-4W"
+            # Strategy 2: 10 EMA Box (Confirmed Breakout, 1-4W)
+            box_bo = check_10_ema_box_breakout(df)
+            if box_bo is not None:
+                box_low, box_high, vol_ratio, box_len = box_bo
+                sl = round(box_low * 0.995, 2)
+                risk = max(close - sl, 0.01)
+                target = round(close + 2.0 * risk, 2)
+                signals_to_insert.append(("10 EMA Box", "1-4W", close, sl, target, 2.0))
+            else:
+                # Strategy 2b: 10 EMA Box (Watchlist, still consolidating inside box)
+                box_wl = check_10_ema_box_watchlist(df)
+                if box_wl is not None:
+                    box_low, box_high, box_len = box_wl
+                    sl = round(box_low * 0.995, 2)
+                    risk = max(box_high - sl, 0.01)
+                    target = round(box_high + 2.0 * risk, 2)
+                    # Entry price is set to box_high (breakout trigger level)
+                    signals_to_insert.append(("10 EMA Box (Watchlist)", "1-4W", box_high, sl, target, 2.0))
 
-            # 3. Breakout (3-week / 15-session consolidation + volume)
-            elif (close > float(df["High"].iloc[-16:-1].max())
-                    and vol >= vol_avg * 1.5 and close > ema20):
-                strategy = "Breakout"
-                timeframe = "1-4W"
+            # Strategy 3: Breakout (1-4W)
+            if (close > float(df["High"].iloc[-16:-1].max())
+                    and vol >= vol_avg20 * 1.5 and close > ema20 and atr > 0):
+                sl = round(close - 1.5 * atr, 2)
+                target = round(close + 2.0 * (close - sl), 2)
+                signals_to_insert.append(("Breakout", "1-4W", close, sl, target, 2.0))
 
-            if strategy:
-                sl = round(close - (1.5 * atr), 2)
-                risk = close - sl
-                if risk <= 0:
+            for strategy, timeframe, entry_p, sl, target, rr in signals_to_insert:
+                if (ticker, strategy) in open_pairs:
                     continue
-                target = round(close + (2.0 * risk), 2)
-
-                supabase.table("signals_log").insert({
+                payload = {
                     "signal_date": today_str,
                     "ticker": ticker,
-                    "company_name": row["company_name"],
-                    "sector": row["sector"],
-                    "timeframe": timeframe,
+                    "company_name": company,
+                    "sector": sector,
                     "strategy": strategy,
-                    "entry_price": round(close, 2),
+                    "timeframe": timeframe,
+                    "entry_price": round(entry_p, 2),
                     "stop_loss": sl,
                     "target_price": target,
-                    "risk_reward": 2.00,
+                    "risk_reward": rr,
                     "status": "OPEN",
                     "days_held": 0,
-                }).execute()
-                print(f"New Signal: {ticker} | {strategy} | Entry: {close:.2f}")
+                }
+                supabase.table("signals_log").insert(payload).execute()
+                open_pairs.add((ticker, strategy))
+                print(f"New Signal: {ticker} | {strategy} | {timeframe} | Entry ₹{entry_p:.2f}")
+
         except Exception as e:
             print(f"Error scanning {ticker}: {e}")
 
 
 if __name__ == "__main__":
-    print("Updating open signals...")
     update_open_signals()
-    print("Scanning Nifty Midcap 150 universe...")
     scan_for_new_signals()
-    print("Done.")
+
