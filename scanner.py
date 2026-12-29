@@ -16,6 +16,7 @@ MAX_HOLD_DAYS = {
     "1-4W": 20,
 }
 
+WATCHLIST_STRAT = "10 EMA Box (Watchlist)"
 NSE_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv"
 
 
@@ -188,6 +189,20 @@ def update_open_signals():
             if after.empty:
                 continue
 
+            update_payload = {}
+
+            # --- LOCK IN NEXT TRADING DAY OPEN PRICE ONCE (never overwrite once set) ---
+            trade_entry_price = row.get("trade_entry_price")
+            trade_date = row.get("trade_date")
+
+            if strat != WATCHLIST_STRAT and trade_entry_price is None:
+                first_trade_bar = after.iloc[0]
+                trade_date = after.index[0].strftime("%Y-%m-%d")
+                trade_entry_price = round(float(first_trade_bar["Open"]), 2)
+                update_payload["trade_date"] = trade_date
+                update_payload["trade_entry_price"] = trade_entry_price
+                print(f"Locked Trade Entry for {ticker} ({strat}): {trade_date} Open @ ₹{trade_entry_price:.2f}")
+
             latest_bar = after.iloc[-1]
             latest_close = float(latest_bar["Close"])
             latest_ema10 = float(latest_bar["EMA10"])
@@ -197,35 +212,37 @@ def update_open_signals():
             days_held = len(after)
             max_days = MAX_HOLD_DAYS.get(row["timeframe"], 20)
 
-            entry = float(row["entry_price"])  # For watchlist, this stores box_high
-            sl = float(row["stop_loss"])       # Static stop: box_low * 0.995
+            signal_close = float(row["entry_price"])  # Signal date close price (or box_high for watchlist)
+            sl = float(row["stop_loss"])
             target = float(row["target_price"])
+
+            # Use Trade Entry Price for return % calculations once available
+            calc_entry = float(trade_entry_price) if trade_entry_price is not None else signal_close
 
             new_status = "OPEN"
             exit_price = None
             exit_date = None
             ret_pct = None
 
-            if strat == "10 EMA Box (Watchlist)":
-                # Point #3: Invalidate ONLY when stock drops below static Stop-Loss (box_low * 0.995)
+            if strat == WATCHLIST_STRAT:
                 if latest_lo <= sl:
                     new_status = "WATCHLIST_INVALIDATED"
                     exit_price = round(latest_close, 2)
                     exit_date = latest_date
-                    ret_pct = 0.0  # Point #2: Always 0% return for watchlist
-                # Point #5: Validated when daily close breaks above Box High
-                elif latest_close > entry:
+                    ret_pct = 0.0
+                elif latest_close > signal_close:
                     new_status = "WATCHLIST_VALID"
                     exit_price = round(latest_close, 2)
                     exit_date = latest_date
                     ret_pct = 0.0
 
-                    # Ensure a matching active '10 EMA Box' trade signal is created
                     if ticker not in open_box_tickers:
                         risk = max(latest_close - sl, 0.01)
                         new_target = round(latest_close + 2.0 * risk, 2)
                         bo_payload = {
                             "signal_date": latest_date or today_str,
+                            "trade_date": None,
+                            "trade_entry_price": None,  # TBD until next trading session open
                             "ticker": ticker,
                             "company_name": row.get("company_name", ""),
                             "sector": row.get("sector", ""),
@@ -240,7 +257,7 @@ def update_open_signals():
                         }
                         supabase.table("signals_log").insert(bo_payload).execute()
                         open_box_tickers.add(ticker)
-                        print(f"Promoted {ticker}: WATCHLIST_VALID -> created 10 EMA Box signal @ ₹{latest_close:.2f}")
+                        print(f"Promoted {ticker}: WATCHLIST_VALID -> created 10 EMA Box signal (Trade Entry: TBD)")
                 elif days_held >= 15:
                     new_status = "WATCHLIST_INVALIDATED"
                     exit_price = round(latest_close, 2)
@@ -274,10 +291,10 @@ def update_open_signals():
                     exit_price = round(latest_close, 2)
                     exit_date = latest_date
 
-            update_payload = {"days_held": days_held}
+            update_payload["days_held"] = days_held
             if new_status != "OPEN":
                 if ret_pct is None:
-                    ret_pct = round(((exit_price - entry) / entry) * 100, 2)
+                    ret_pct = round(((exit_price - calc_entry) / calc_entry) * 100, 2)
                 update_payload.update({
                     "status": new_status,
                     "exit_price": exit_price,
@@ -344,14 +361,14 @@ def scan_for_new_signals():
                 target = round(close + 2.0 * risk, 2)
                 signals_to_insert.append(("10 EMA Box", "1-4W", close, sl, target, 2.0))
             else:
-                # Strategy 2b: 10 EMA Box (Watchlist) -> entry_price stores box_high
+                # Strategy 2b: 10 EMA Box (Watchlist)
                 box_wl = check_10_ema_box_watchlist(df)
                 if box_wl is not None:
                     box_low, box_high, box_len = box_wl
                     sl = round(box_low * 0.995, 2)
                     risk = max(box_high - sl, 0.01)
                     target = round(box_high + 2.0 * risk, 2)
-                    signals_to_insert.append(("10 EMA Box (Watchlist)", "1-4W", box_high, sl, target, 2.0))
+                    signals_to_insert.append((WATCHLIST_STRAT, "1-4W", box_high, sl, target, 2.0))
 
             # Strategy 3: Breakout (1-4W)
             if (close > float(df["High"].iloc[-16:-1].max())
@@ -360,17 +377,19 @@ def scan_for_new_signals():
                 target = round(close + 2.0 * (close - sl), 2)
                 signals_to_insert.append(("Breakout", "1-4W", close, sl, target, 2.0))
 
-            for strategy, timeframe, entry_p, sl, target, rr in signals_to_insert:
+            for strategy, timeframe, sig_close, sl, target, rr in signals_to_insert:
                 if (ticker, strategy) in open_pairs:
                     continue
                 payload = {
                     "signal_date": today_str,
+                    "trade_date": None,          # Filled on next trading day
+                    "trade_entry_price": None,   # Displayed as 'TBD' until next session open
                     "ticker": ticker,
                     "company_name": company,
                     "sector": sector,
                     "strategy": strategy,
                     "timeframe": timeframe,
-                    "entry_price": round(entry_p, 2),
+                    "entry_price": round(sig_close, 2),  # Signal date close price (or box_high for watchlist)
                     "stop_loss": sl,
                     "target_price": target,
                     "risk_reward": rr,
@@ -379,7 +398,7 @@ def scan_for_new_signals():
                 }
                 supabase.table("signals_log").insert(payload).execute()
                 open_pairs.add((ticker, strategy))
-                print(f"New Signal: {ticker} | {strategy} | {timeframe} | Entry/BoxHigh ₹{entry_p:.2f}")
+                print(f"New Signal: {ticker} | {strategy} | Signal Close ₹{sig_close:.2f} | Trade Entry: TBD")
 
         except Exception as e:
             print(f"Error scanning {ticker}: {e}")
