@@ -6,6 +6,8 @@ from supabase import create_client
 
 st.set_page_config(page_title="NSE Midcap Swing Screener", layout="wide")
 
+WATCHLIST_STRAT = "10 EMA Box (Watchlist)"
+
 # --- CUSTOM CSS FOR MODERN TRADING TERMINAL LOOK ---
 st.markdown("""
 <style>
@@ -17,7 +19,6 @@ st.markdown("""
         padding-bottom: 2rem;
     }
 
-    /* Signal Card Styling */
     .signal-card {
         background: #FFFFFF;
         border-radius: 12px;
@@ -96,6 +97,9 @@ st.markdown("""
     .entry-label, .entry-value { color: #1E40AF; }
     .stop-label, .stop-value   { color: #DC2626; }
     .target-label, .target-value { color: #059669; }
+    .box-low-label, .box-low-value { color: #475569; }
+    .box-high-label, .box-high-value { color: #1E40AF; }
+    .trigger-label, .trigger-value { color: #D97706; }
 
     .card-footer {
         display: flex;
@@ -107,7 +111,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Strategy Color Themes (Top border, badge background, badge text)
 STRATEGY_COLORS = {
     "EMA PullBack 20>50":     {"accent": "#4F46E5", "bg": "#EEF2FF", "text": "#3730A3"},  # Indigo
     "10 EMA Box":             {"accent": "#0EA5E9", "bg": "#E0F2FE", "text": "#0369A1"},  # Sky Blue
@@ -151,11 +154,13 @@ kpi1.metric("Nifty 50 Regime", f"{nifty_val:,.1f}" if nifty_val else "—", regi
             delta_color="normal" if is_bullish else "inverse")
 
 if not df.empty:
-    closed = df[df["status"] != "OPEN"]
-    wins = closed[closed["status"] == "TARGET_HIT"]
-    win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
-    avg_ret = closed["return_pct"].mean() if len(closed) > 0 else 0.0
-    open_count = len(df[df["status"] == "OPEN"])
+    # Exclude Watchlist rows from real trade KPIs
+    real_trades = df[df["strategy"] != WATCHLIST_STRAT]
+    closed_real = real_trades[real_trades["status"] != "OPEN"]
+    wins = closed_real[closed_real["status"] == "TARGET_HIT"]
+    win_rate = (len(wins) / len(closed_real) * 100) if len(closed_real) > 0 else 0.0
+    avg_ret = closed_real["return_pct"].mean() if len(closed_real) > 0 else 0.0
+    open_count = len(real_trades[real_trades["status"] == "OPEN"])
 else:
     win_rate, avg_ret, open_count = 0.0, 0.0, 0
 
@@ -165,113 +170,185 @@ kpi4.metric("Avg Closed Return", f"{avg_ret:+.2f}%")
 
 st.divider()
 
-# --- TABS ---
-tab1, tab2 = st.tabs(["Live Signal Screener", "Historical Performance Log"])
+# --- TABS (Point #1: Separate 'Next Inline' tab for Watchlist) ---
+tab1, tab2, tab3 = st.tabs(["Live Signal Screener", "Next Inline", "Historical Performance Log"])
 
 with tab1:
-    if df.empty or df[df["status"] == "OPEN"].empty:
+    if df.empty:
         st.info("No active OPEN signals yet. Run the daily scanner workflow in GitHub Actions to populate calls.")
     else:
-        open_df = df[df["status"] == "OPEN"].copy()
-        f1, f2, f3 = st.columns([1.2, 1.5, 1])
-        tf_filter = f1.selectbox("Timeframe", ["All", "1-10D", "1-4W"])
-        strat_filter = f2.multiselect("Strategy", sorted(open_df["strategy"].unique().tolist()))
-        view_mode = f3.radio("View Mode", ["Card Grid", "Table View"], horizontal=True)
-
-        if tf_filter != "All":
-            open_df = open_df[open_df["timeframe"] == tf_filter]
-        if strat_filter:
-            open_df = open_df[open_df["strategy"].isin(strat_filter)]
-
-        if view_mode == "Table View":
-            display_cols = ["signal_date", "ticker", "company_name", "sector", "strategy",
-                            "timeframe", "entry_price", "stop_loss", "target_price", "days_held"]
-            st.dataframe(
-                open_df[display_cols],
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "entry_price": st.column_config.NumberColumn("Entry / Trigger", format="₹%.2f"),
-                    "stop_loss": st.column_config.NumberColumn("Stop-Loss", format="₹%.2f"),
-                    "target_price": st.column_config.NumberColumn("Target", format="₹%.2f"),
-                }
-            )
+        open_df = df[(df["status"] == "OPEN") & (df["strategy"] != WATCHLIST_STRAT)].copy()
+        if open_df.empty:
+            st.info("No active trade signals right now. Check the **Next Inline** tab for upcoming watchlist setups.")
         else:
-            cols = st.columns(3)
-            for idx, (_, row) in enumerate(open_df.iterrows()):
-                ticker_clean = row["ticker"].replace(".NS", "")
-                strat = row["strategy"]
-                theme = STRATEGY_COLORS.get(strat, DEFAULT_COLOR)
-                company = row.get("company_name") or ""
-                sector = row.get("sector") or ""
-                tf = row.get("timeframe") or ""
-                entry_label = "Trigger" if strat == "10 EMA Box (Watchlist)" else "Entry"
+            f1, f2, f3 = st.columns([1.2, 1.5, 1])
+            tf_filter = f1.selectbox("Timeframe", ["All", "1-10D", "1-4W"], key="live_tf")
+            strat_filter = f2.multiselect("Strategy", sorted(open_df["strategy"].unique().tolist()), key="live_strat")
+            view_mode = f3.radio("View Mode", ["Card Grid", "Table View"], horizontal=True, key="live_view")
 
-                card_html = f"""
-                <div class="signal-card" style="border-top-color: {theme['accent']};">
-                    <div class="card-header">
-                        <span class="stock-ticker">{ticker_clean}</span>
-                        <span class="strategy-badge" style="background:{theme['bg']}; color:{theme['text']};">{strat}</span>
-                    </div>
-                    <div class="stock-meta" title="{company} · {sector} · {tf}">
-                        {company} · {sector} · <b>{tf}</b>
-                    </div>
-                    <div class="price-grid">
-                        <div class="price-box">
-                            <span class="price-label entry-label">{entry_label}</span>
-                            <span class="price-value entry-value">₹{row['entry_price']:,.2f}</span>
+            if tf_filter != "All":
+                open_df = open_df[open_df["timeframe"] == tf_filter]
+            if strat_filter:
+                open_df = open_df[open_df["strategy"].isin(strat_filter)]
+
+            if view_mode == "Table View":
+                display_cols = ["signal_date", "ticker", "company_name", "sector", "strategy",
+                                "timeframe", "entry_price", "stop_loss", "target_price", "days_held"]
+                st.dataframe(
+                    open_df[display_cols],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "entry_price": st.column_config.NumberColumn("Entry", format="₹%.2f"),
+                        "stop_loss": st.column_config.NumberColumn("Stop-Loss", format="₹%.2f"),
+                        "target_price": st.column_config.NumberColumn("Target", format="₹%.2f"),
+                    }
+                )
+            else:
+                cols = st.columns(3)
+                for idx, (_, row) in enumerate(open_df.iterrows()):
+                    ticker_clean = row["ticker"].replace(".NS", "")
+                    strat = row["strategy"]
+                    theme = STRATEGY_COLORS.get(strat, DEFAULT_COLOR)
+                    company = row.get("company_name") or ""
+                    sector = row.get("sector") or ""
+                    tf = row.get("timeframe") or ""
+
+                    card_html = f"""
+                    <div class="signal-card" style="border-top-color: {theme['accent']};">
+                        <div class="card-header">
+                            <span class="stock-ticker">{ticker_clean}</span>
+                            <span class="strategy-badge" style="background:{theme['bg']}; color:{theme['text']};">{strat}</span>
                         </div>
-                        <div class="price-box">
-                            <span class="price-label stop-label">Stop-Loss</span>
-                            <span class="price-value stop-value">₹{row['stop_loss']:,.2f}</span>
+                        <div class="stock-meta" title="{company} · {sector} · {tf}">
+                            {company} · {sector} · <b>{tf}</b>
                         </div>
-                        <div class="price-box">
-                            <span class="price-label target-label">Target</span>
-                            <span class="price-value target-value">₹{row['target_price']:,.2f}</span>
+                        <div class="price-grid">
+                            <div class="price-box">
+                                <span class="price-label entry-label">Entry</span>
+                                <span class="price-value entry-value">₹{row['entry_price']:,.2f}</span>
+                            </div>
+                            <div class="price-box">
+                                <span class="price-label stop-label">Stop-Loss</span>
+                                <span class="price-value stop-value">₹{row['stop_loss']:,.2f}</span>
+                            </div>
+                            <div class="price-box">
+                                <span class="price-label target-label">Target</span>
+                                <span class="price-value target-value">₹{row['target_price']:,.2f}</span>
+                            </div>
+                        </div>
+                        <div class="card-footer">
+                            <span>📅 {row['signal_date']}</span>
+                            <span>R:R 1:{row['risk_reward']} · Held: {row['days_held']}d</span>
                         </div>
                     </div>
-                    <div class="card-footer">
-                        <span>📅 {row['signal_date']}</span>
-                        <span>R:R 1:{row['risk_reward']} · Held: {row['days_held']}d</span>
-                    </div>
-                </div>
-                """
-                with cols[idx % 3]:
-                    st.markdown(card_html, unsafe_allow_html=True)
+                    """
+                    with cols[idx % 3]:
+                        st.markdown(card_html, unsafe_allow_html=True)
 
 with tab2:
-    if df.empty or df[df["status"] != "OPEN"].empty:
-        st.info("Closed calls will appear here once active signals hit Target, Stop-Loss, or Time Exit.")
+    st.caption("Potential **10 EMA Box** candidates still consolidating inside the box. These are **not** active trades until price closes above the **Trigger Price**.")
+    if df.empty:
+        st.info("No watchlist candidates yet.")
     else:
-        closed_df = df[df["status"] != "OPEN"].copy()
-        summary = closed_df.groupby("strategy").agg(
-            Total_Calls=("id", "count"),
-            Wins=("status", lambda s: (s == "TARGET_HIT").sum()),
-            Avg_Return_Pct=("return_pct", "mean")
-        ).reset_index()
-        summary["Win_Rate_%"] = (summary["Wins"] / summary["Total_Calls"] * 100).round(1)
-        st.subheader("Performance by Strategy")
-        st.dataframe(summary, use_container_width=True, hide_index=True)
+        wl_df = df[(df["status"] == "OPEN") & (df["strategy"] == WATCHLIST_STRAT)].copy()
+        if wl_df.empty:
+            st.info("No active **Next Inline** watchlist candidates right now.")
+        else:
+            # Point #4: Derive Box Low, Box High, and Trigger Price (just above Box High)
+            wl_df["box_high"] = wl_df["entry_price"].astype(float)
+            wl_df["box_low"] = (wl_df["stop_loss"].astype(float) / 0.995).round(2)
+            wl_df["trigger_price"] = (wl_df["box_high"] * 1.001).round(2)
 
-        fig = px.bar(
-            summary,
-            x="strategy",
-            y="Win_Rate_%",
-            text="Win_Rate_%",
-            title="Win Rate % by Strategy",
-            color="strategy",
-            color_discrete_map={
-                "EMA PullBack 20>50": "#4F46E5",
-                "10 EMA Box": "#0EA5E9",
-                "10 EMA Box (Watchlist)": "#D97706",
-                "Breakout": "#059669",
-            }
-        )
-        st.plotly_chart(fig, use_container_width=True)
+            view_wl = st.radio("View Mode", ["Card Grid", "Table View"], horizontal=True, key="wl_view")
+            if view_wl == "Table View":
+                st.dataframe(
+                    wl_df[["signal_date", "ticker", "company_name", "sector", "box_low", "box_high", "trigger_price", "stop_loss", "days_held"]],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "box_low": st.column_config.NumberColumn("Box Low", format="₹%.2f"),
+                        "box_high": st.column_config.NumberColumn("Box High", format="₹%.2f"),
+                        "trigger_price": st.column_config.NumberColumn("Trigger Price", format="₹%.2f"),
+                        "stop_loss": st.column_config.NumberColumn("Invalidation SL", format="₹%.2f"),
+                    }
+                )
+            else:
+                cols = st.columns(3)
+                theme = STRATEGY_COLORS[WATCHLIST_STRAT]
+                for idx, (_, row) in enumerate(wl_df.iterrows()):
+                    ticker_clean = row["ticker"].replace(".NS", "")
+                    company = row.get("company_name") or ""
+                    sector = row.get("sector") or ""
+                    card_html = f"""
+                    <div class="signal-card" style="border-top-color: {theme['accent']};">
+                        <div class="card-header">
+                            <span class="stock-ticker">{ticker_clean}</span>
+                            <span class="strategy-badge" style="background:{theme['bg']}; color:{theme['text']};">Next Inline</span>
+                        </div>
+                        <div class="stock-meta" title="{company} · {sector}">
+                            {company} · {sector} · <b>10 EMA Box</b>
+                        </div>
+                        <div class="price-grid">
+                            <div class="price-box">
+                                <span class="price-label box-low-label">Box Low</span>
+                                <span class="price-value box-low-value">₹{row['box_low']:,.2f}</span>
+                            </div>
+                            <div class="price-box">
+                                <span class="price-label box-high-label">Box High</span>
+                                <span class="price-value box-high-value">₹{row['box_high']:,.2f}</span>
+                            </div>
+                            <div class="price-box">
+                                <span class="price-label trigger-label">Trigger</span>
+                                <span class="price-value trigger-value">₹{row['trigger_price']:,.2f}</span>
+                            </div>
+                        </div>
+                        <div class="card-footer">
+                            <span>📅 {row['signal_date']}</span>
+                            <span>Invalidation SL: ₹{row['stop_loss']:,.2f} · Day {row['days_held']}</span>
+                        </div>
+                    </div>
+                    """
+                    with cols[idx % 3]:
+                        st.markdown(card_html, unsafe_allow_html=True)
 
-        st.subheader("Full Signal Ledger")
-        st.dataframe(closed_df[[
+with tab3:
+    if df.empty or df[df["status"] != "OPEN"].empty:
+        st.info("Closed calls and invalidated/validated watchlist items will appear here.")
+    else:
+        closed_all = df[df["status"] != "OPEN"].copy()
+
+        # Real trades performance (excludes Watchlist)
+        closed_trades = closed_all[closed_all["strategy"] != WATCHLIST_STRAT].copy()
+        if not closed_trades.empty:
+            summary = closed_trades.groupby("strategy").agg(
+                Total_Calls=("id", "count"),
+                Wins=("status", lambda s: (s == "TARGET_HIT").sum()),
+                Avg_Return_Pct=("return_pct", "mean")
+            ).reset_index()
+            summary["Win_Rate_%"] = (summary["Wins"] / summary["Total_Calls"] * 100).round(1)
+            st.subheader("Performance by Strategy (Real Trades Only)")
+            st.dataframe(summary, use_container_width=True, hide_index=True)
+
+            fig = px.bar(
+                summary,
+                x="strategy",
+                y="Win_Rate_%",
+                text="Win_Rate_%",
+                title="Win Rate % by Strategy",
+                color="strategy",
+                color_discrete_map={
+                    "EMA PullBack 20>50": "#4F46E5",
+                    "10 EMA Box": "#0EA5E9",
+                    "Breakout": "#059669",
+                }
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Full Signal & Watchlist Ledger")
+        st.dataframe(closed_all[[
             "signal_date", "ticker", "strategy", "timeframe",
             "entry_price", "stop_loss", "target_price",
             "status", "exit_date", "exit_price", "return_pct", "days_held"
         ]], use_container_width=True, hide_index=True)
+        
