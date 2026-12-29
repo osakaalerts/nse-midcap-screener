@@ -67,15 +67,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def check_10_ema_box_breakout(df: pd.DataFrame):
-    """
-    Stage 2: '10 EMA Box' (Confirmed Breakout)
-    1. Uptrend first: on box start day, EMA10 > EMA21 > EMA50, and close before box >= 10% above 30-session low close.
-    2. Box: 4 to 15 consecutive sessions where every close >= that day's EMA10 (longest run counts).
-    3. Tight: (box_high - box_low) / box_low <= 0.10 (10%).
-    4. Breakout close: daily close above box_high within the last 3 sessions,
-       with every close since still above box_high and EMA10.
-    Returns (box_low, box_high, vol_ratio, box_len) if valid breakout, else None.
-    """
+    """Stage 2: '10 EMA Box' (Confirmed Breakout)."""
     n = len(df)
     if n < 60:
         return None
@@ -127,12 +119,7 @@ def check_10_ema_box_breakout(df: pd.DataFrame):
 
 
 def check_10_ema_box_watchlist(df: pd.DataFrame):
-    """
-    Stage 1: '10 EMA Box (Watchlist)' (In a box, not broken out yet)
-    Checks if the stock is currently ending inside a valid 4 to 15 session tight box
-    above the 10 EMA, with the exact same uptrend stack and <=10% depth rules.
-    Returns (box_low, box_high, box_len) if valid watchlist box, else None.
-    """
+    """Stage 1: '10 EMA Box (Watchlist)' (In a box, not broken out yet)."""
     n = len(df)
     if n < 60:
         return None
@@ -145,28 +132,23 @@ def check_10_ema_box_watchlist(df: pd.DataFrame):
 
         box = df.iloc[box_start:box_end + 1]
 
-        # Every close inside the box (including today) >= that day's 10 EMA
         if not (box["Close"] >= box["EMA10"]).all():
             continue
 
-        # Rule 1: Uptrend stack on first day of the box
         first = df.iloc[box_start]
         if not (float(first["EMA10"]) > float(first["EMA21"]) > float(first["EMA50"])):
             continue
 
-        # Close before box >= 10% above lowest close of prior 30 sessions
         pre_box_close = float(df["Close"].iloc[box_start - 1])
         low_30 = float(df["Close"].iloc[box_start - 31:box_start - 1].min())
         if low_30 <= 0 or (pre_box_close / low_30) < 1.10:
             continue
 
-        # Rule 3: Box tightness <= 10%
         box_high = float(box["High"].max())
         box_low = float(box["Low"].min())
         if box_low <= 0 or ((box_high - box_low) / box_low) > 0.10:
             continue
 
-        # Today must still be inside the box (hasn't closed above prior box high)
         prior_box_high = float(df["High"].iloc[box_start:box_end].max())
         today_close = float(df["Close"].iloc[box_end])
         if today_close > prior_box_high:
@@ -184,6 +166,11 @@ def update_open_signals():
     if not open_rows:
         print("No open signals to update.")
         return
+
+    open_box_tickers = {
+        r["ticker"] for r in open_rows if r.get("strategy") == "10 EMA Box"
+    }
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for row in open_rows:
         ticker = row["ticker"]
@@ -206,57 +193,91 @@ def update_open_signals():
             latest_ema10 = float(latest_bar["EMA10"])
             latest_hi = float(after["High"].max())
             latest_lo = float(after["Low"].min())
+            latest_date = after.index[-1].strftime("%Y-%m-%d")
             days_held = len(after)
             max_days = MAX_HOLD_DAYS.get(row["timeframe"], 20)
 
-            entry = float(row["entry_price"])
-            sl = float(row["stop_loss"])
+            entry = float(row["entry_price"])  # For watchlist, this stores box_high
+            sl = float(row["stop_loss"])       # Static stop: box_low * 0.995
             target = float(row["target_price"])
 
             new_status = "OPEN"
             exit_price = None
             exit_date = None
+            ret_pct = None
 
-            if strat == "10 EMA Box":
+            if strat == "10 EMA Box (Watchlist)":
+                # Point #3: Invalidate ONLY when stock drops below static Stop-Loss (box_low * 0.995)
+                if latest_lo <= sl:
+                    new_status = "WATCHLIST_INVALIDATED"
+                    exit_price = round(latest_close, 2)
+                    exit_date = latest_date
+                    ret_pct = 0.0  # Point #2: Always 0% return for watchlist
+                # Point #5: Validated when daily close breaks above Box High
+                elif latest_close > entry:
+                    new_status = "WATCHLIST_VALID"
+                    exit_price = round(latest_close, 2)
+                    exit_date = latest_date
+                    ret_pct = 0.0
+
+                    # Ensure a matching active '10 EMA Box' trade signal is created
+                    if ticker not in open_box_tickers:
+                        risk = max(latest_close - sl, 0.01)
+                        new_target = round(latest_close + 2.0 * risk, 2)
+                        bo_payload = {
+                            "signal_date": latest_date or today_str,
+                            "ticker": ticker,
+                            "company_name": row.get("company_name", ""),
+                            "sector": row.get("sector", ""),
+                            "strategy": "10 EMA Box",
+                            "timeframe": "1-4W",
+                            "entry_price": round(latest_close, 2),
+                            "stop_loss": sl,
+                            "target_price": new_target,
+                            "risk_reward": 2.0,
+                            "status": "OPEN",
+                            "days_held": 0,
+                        }
+                        supabase.table("signals_log").insert(bo_payload).execute()
+                        open_box_tickers.add(ticker)
+                        print(f"Promoted {ticker}: WATCHLIST_VALID -> created 10 EMA Box signal @ ₹{latest_close:.2f}")
+                elif days_held >= 15:
+                    new_status = "WATCHLIST_INVALIDATED"
+                    exit_price = round(latest_close, 2)
+                    exit_date = latest_date
+                    ret_pct = 0.0
+
+            elif strat == "10 EMA Box":
                 if latest_lo <= sl:
                     new_status = "STOP_HIT"
                     exit_price = sl
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
                 elif latest_close < latest_ema10:
                     new_status = "STOP_HIT"
                     exit_price = round(latest_close, 2)
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
                 elif days_held >= max_days:
                     new_status = "TIME_EXIT"
                     exit_price = round(latest_close, 2)
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
-            elif strat == "10 EMA Box (Watchlist)":
-                # Watchlist box breaks down if it closes under 10 EMA, or expires after 15 days
-                if latest_close < latest_ema10 or latest_lo <= sl:
-                    new_status = "STOP_HIT"
-                    exit_price = round(latest_close, 2)
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
-                elif days_held >= 15:
-                    new_status = "TIME_EXIT"
-                    exit_price = round(latest_close, 2)
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
             else:
                 if latest_lo <= sl:
                     new_status = "STOP_HIT"
                     exit_price = sl
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
                 elif latest_hi >= target:
                     new_status = "TARGET_HIT"
                     exit_price = target
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
                 elif days_held >= max_days:
                     new_status = "TIME_EXIT"
                     exit_price = round(latest_close, 2)
-                    exit_date = after.index[-1].strftime("%Y-%m-%d")
+                    exit_date = latest_date
 
             update_payload = {"days_held": days_held}
             if new_status != "OPEN":
-                ret_pct = round(((exit_price - entry) / entry) * 100, 2)
+                if ret_pct is None:
+                    ret_pct = round(((exit_price - entry) / entry) * 100, 2)
                 update_payload.update({
                     "status": new_status,
                     "exit_price": exit_price,
@@ -323,14 +344,13 @@ def scan_for_new_signals():
                 target = round(close + 2.0 * risk, 2)
                 signals_to_insert.append(("10 EMA Box", "1-4W", close, sl, target, 2.0))
             else:
-                # Strategy 2b: 10 EMA Box (Watchlist, still consolidating inside box)
+                # Strategy 2b: 10 EMA Box (Watchlist) -> entry_price stores box_high
                 box_wl = check_10_ema_box_watchlist(df)
                 if box_wl is not None:
                     box_low, box_high, box_len = box_wl
                     sl = round(box_low * 0.995, 2)
                     risk = max(box_high - sl, 0.01)
                     target = round(box_high + 2.0 * risk, 2)
-                    # Entry price is set to box_high (breakout trigger level)
                     signals_to_insert.append(("10 EMA Box (Watchlist)", "1-4W", box_high, sl, target, 2.0))
 
             # Strategy 3: Breakout (1-4W)
@@ -359,7 +379,7 @@ def scan_for_new_signals():
                 }
                 supabase.table("signals_log").insert(payload).execute()
                 open_pairs.add((ticker, strategy))
-                print(f"New Signal: {ticker} | {strategy} | {timeframe} | Entry ₹{entry_p:.2f}")
+                print(f"New Signal: {ticker} | {strategy} | {timeframe} | Entry/BoxHigh ₹{entry_p:.2f}")
 
         except Exception as e:
             print(f"Error scanning {ticker}: {e}")
@@ -368,4 +388,4 @@ def scan_for_new_signals():
 if __name__ == "__main__":
     update_open_signals()
     scan_for_new_signals()
-
+    
