@@ -8,7 +8,6 @@ st.set_page_config(page_title="NSE Midcap Swing Screener", layout="wide")
 
 WATCHLIST_STRAT = "10 EMA Box (Watchlist)"
 
-# --- CUSTOM CSS FOR MODERN TRADING TERMINAL LOOK ---
 st.markdown("""
 <style>
     .stApp {
@@ -60,7 +59,7 @@ st.markdown("""
     .stock-meta {
         font-size: 12.5px;
         color: #475569;
-        margin-bottom: 14px;
+        margin-bottom: 12px;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -74,7 +73,7 @@ st.markdown("""
         background-color: #F8FAFC;
         border-radius: 8px;
         border: 1px solid #E2E8F0;
-        margin-bottom: 12px;
+        margin-bottom: 10px;
     }
     .price-box {
         display: flex;
@@ -101,6 +100,11 @@ st.markdown("""
     .box-high-label, .box-high-value { color: #1E40AF; }
     .trigger-label, .trigger-value { color: #D97706; }
 
+    .card-subinfo {
+        font-size: 11px;
+        color: #475569;
+        margin-bottom: 8px;
+    }
     .card-footer {
         display: flex;
         justify-content: space-between;
@@ -112,10 +116,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 STRATEGY_COLORS = {
-    "EMA PullBack 20>50":     {"accent": "#4F46E5", "bg": "#EEF2FF", "text": "#3730A3"},  # Indigo
-    "10 EMA Box":             {"accent": "#0EA5E9", "bg": "#E0F2FE", "text": "#0369A1"},  # Sky Blue
-    "10 EMA Box (Watchlist)": {"accent": "#D97706", "bg": "#FEF3C7", "text": "#92400E"},  # Amber
-    "Breakout":               {"accent": "#059669", "bg": "#ECFDF5", "text": "#065F46"},  # Emerald
+    "EMA PullBack 20>50":     {"accent": "#4F46E5", "bg": "#EEF2FF", "text": "#3730A3"},
+    "10 EMA Box":             {"accent": "#0EA5E9", "bg": "#E0F2FE", "text": "#0369A1"},
+    "10 EMA Box (Watchlist)": {"accent": "#D97706", "bg": "#FEF3C7", "text": "#92400E"},
+    "Breakout":               {"accent": "#059669", "bg": "#ECFDF5", "text": "#065F46"},
 }
 DEFAULT_COLOR = {"accent": "#475569", "bg": "#F1F5F9", "text": "#334155"}
 
@@ -144,6 +148,16 @@ def get_market_regime():
     except Exception:
         return "UNKNOWN", 0.0, True
 
+def fmt_trade_entry(val):
+    if pd.isna(val) or val is None:
+        return "TBD"
+    return f"₹{float(val):,.2f}"
+
+def fmt_trade_date(val):
+    if pd.isna(val) or val is None or str(val).strip() == "":
+        return "TBD"
+    return str(val)
+
 # --- TOP GLOBAL BAR ---
 st.title("NSE Midcap Swing Screener")
 regime_text, nifty_val, is_bullish = get_market_regime()
@@ -154,7 +168,6 @@ kpi1.metric("Nifty 50 Regime", f"{nifty_val:,.1f}" if nifty_val else "—", regi
             delta_color="normal" if is_bullish else "inverse")
 
 if not df.empty:
-    # Exclude Watchlist rows from real trade KPIs
     real_trades = df[df["strategy"] != WATCHLIST_STRAT]
     closed_real = real_trades[real_trades["status"] != "OPEN"]
     wins = closed_real[closed_real["status"] == "TARGET_HIT"]
@@ -170,7 +183,6 @@ kpi4.metric("Avg Closed Return", f"{avg_ret:+.2f}%")
 
 st.divider()
 
-# --- TABS (Point #1: Separate 'Next Inline' tab for Watchlist) ---
 tab1, tab2, tab3 = st.tabs(["Live Signal Screener", "Next Inline", "Historical Performance Log"])
 
 with tab1:
@@ -191,15 +203,29 @@ with tab1:
             if strat_filter:
                 open_df = open_df[open_df["strategy"].isin(strat_filter)]
 
+            if "trade_entry_price" not in open_df.columns:
+                open_df["trade_entry_price"] = None
+            if "trade_date" not in open_df.columns:
+                open_df["trade_date"] = None
+
             if view_mode == "Table View":
-                display_cols = ["signal_date", "ticker", "company_name", "sector", "strategy",
-                                "timeframe", "entry_price", "stop_loss", "target_price", "days_held"]
+                tbl = open_df.copy()
+                tbl["trade_date_disp"] = tbl["trade_date"].apply(fmt_trade_date)
+                tbl["trade_entry_disp"] = tbl["trade_entry_price"].apply(fmt_trade_entry)
+                display_cols = [
+                    "signal_date", "entry_price", "trade_date_disp", "trade_entry_disp",
+                    "ticker", "company_name", "strategy", "timeframe",
+                    "stop_loss", "target_price", "days_held"
+                ]
                 st.dataframe(
-                    open_df[display_cols],
+                    tbl[display_cols],
                     use_container_width=True,
                     hide_index=True,
                     column_config={
-                        "entry_price": st.column_config.NumberColumn("Entry", format="₹%.2f"),
+                        "signal_date": "Signal Date",
+                        "entry_price": st.column_config.NumberColumn("Signal Date Close", format="₹%.2f"),
+                        "trade_date_disp": "Trade Date",
+                        "trade_entry_disp": "Trade Entry Price",
                         "stop_loss": st.column_config.NumberColumn("Stop-Loss", format="₹%.2f"),
                         "target_price": st.column_config.NumberColumn("Target", format="₹%.2f"),
                     }
@@ -213,6 +239,8 @@ with tab1:
                     company = row.get("company_name") or ""
                     sector = row.get("sector") or ""
                     tf = row.get("timeframe") or ""
+                    trade_entry_str = fmt_trade_entry(row.get("trade_entry_price"))
+                    trade_date_str = fmt_trade_date(row.get("trade_date"))
 
                     card_html = f"""
                     <div class="signal-card" style="border-top-color: {theme['accent']};">
@@ -225,8 +253,8 @@ with tab1:
                         </div>
                         <div class="price-grid">
                             <div class="price-box">
-                                <span class="price-label entry-label">Entry</span>
-                                <span class="price-value entry-value">₹{row['entry_price']:,.2f}</span>
+                                <span class="price-label entry-label">Trade Entry</span>
+                                <span class="price-value entry-value">{trade_entry_str}</span>
                             </div>
                             <div class="price-box">
                                 <span class="price-label stop-label">Stop-Loss</span>
@@ -237,9 +265,12 @@ with tab1:
                                 <span class="price-value target-value">₹{row['target_price']:,.2f}</span>
                             </div>
                         </div>
+                        <div class="card-subinfo">
+                            Signal Close: <b>₹{row['entry_price']:,.2f}</b> ({row['signal_date']}) · Trade Date: <b>{trade_date_str}</b>
+                        </div>
                         <div class="card-footer">
-                            <span>📅 {row['signal_date']}</span>
-                            <span>R:R 1:{row['risk_reward']} · Held: {row['days_held']}d</span>
+                            <span>R:R 1:{row['risk_reward']}</span>
+                            <span>Held: {row['days_held']}d</span>
                         </div>
                     </div>
                     """
@@ -255,7 +286,6 @@ with tab2:
         if wl_df.empty:
             st.info("No active **Next Inline** watchlist candidates right now.")
         else:
-            # Point #4: Derive Box Low, Box High, and Trigger Price (just above Box High)
             wl_df["box_high"] = wl_df["entry_price"].astype(float)
             wl_df["box_low"] = (wl_df["stop_loss"].astype(float) / 0.995).round(2)
             wl_df["trigger_price"] = (wl_df["box_high"] * 1.001).round(2)
@@ -317,8 +347,11 @@ with tab3:
         st.info("Closed calls and invalidated/validated watchlist items will appear here.")
     else:
         closed_all = df[df["status"] != "OPEN"].copy()
+        if "trade_entry_price" not in closed_all.columns:
+            closed_all["trade_entry_price"] = None
+        if "trade_date" not in closed_all.columns:
+            closed_all["trade_date"] = None
 
-        # Real trades performance (excludes Watchlist)
         closed_trades = closed_all[closed_all["strategy"] != WATCHLIST_STRAT].copy()
         if not closed_trades.empty:
             summary = closed_trades.groupby("strategy").agg(
@@ -346,9 +379,25 @@ with tab3:
             st.plotly_chart(fig, use_container_width=True)
 
         st.subheader("Full Signal & Watchlist Ledger")
-        st.dataframe(closed_all[[
-            "signal_date", "ticker", "strategy", "timeframe",
-            "entry_price", "stop_loss", "target_price",
-            "status", "exit_date", "exit_price", "return_pct", "days_held"
-        ]], use_container_width=True, hide_index=True)
-        
+        ledger = closed_all.copy()
+        ledger["trade_date_disp"] = ledger["trade_date"].apply(fmt_trade_date)
+        ledger["trade_entry_disp"] = ledger["trade_entry_price"].apply(fmt_trade_entry)
+        st.dataframe(
+            ledger[[
+                "signal_date", "entry_price", "trade_date_disp", "trade_entry_disp",
+                "ticker", "strategy", "timeframe", "stop_loss", "target_price",
+                "status", "exit_date", "exit_price", "return_pct", "days_held"
+            ]],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "signal_date": "Signal Date",
+                "entry_price": st.column_config.NumberColumn("Signal Date Close", format="₹%.2f"),
+                "trade_date_disp": "Trade Date",
+                "trade_entry_disp": "Trade Entry Price",
+                "stop_loss": st.column_config.NumberColumn("Stop-Loss", format="₹%.2f"),
+                "target_price": st.column_config.NumberColumn("Target", format="₹%.2f"),
+                "exit_price": st.column_config.NumberColumn("Exit Price", format="₹%.2f"),
+                "return_pct": st.column_config.NumberColumn("Return %", format="%.2f%%"),
+            }
+        )
